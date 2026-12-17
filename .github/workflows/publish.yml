@@ -1,0 +1,166 @@
+name: Validate and publish npm package
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      artifact-id: ${{ steps.artifact.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Use the validated npm CLI
+        run: npm install --global npm@11.13.0 --ignore-scripts
+      - name: Validate the release tag and source commit
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          node <<'NODE'
+          const assert = require('node:assert/strict');
+          const { version } = require('./package.json');
+          assert([version, `v${version}`].includes(process.env.RELEASE_TAG), 'Release tag must match package.json');
+          assert.equal(/^\d+\.\d+\.\d+-/.test(version), process.env.PRERELEASE === 'true', 'Prerelease flag must match the version');
+          NODE
+          git merge-base --is-ancestor HEAD origin/main
+      - run: npm ci --legacy-peer-deps --no-audit --no-fund
+      - run: npm test
+      - name: Pack and inspect the public artifact
+        run: |
+          mkdir -p "$RUNNER_TEMP/npm-release"
+          npm pack . --pack-destination "$RUNNER_TEMP" --ignore-scripts --json > "$RUNNER_TEMP/pack.json"
+          node <<'NODE'
+          const assert = require('node:assert/strict');
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const crypto = require('node:crypto');
+          const source = require('./package.json');
+          const lock = require('./package-lock.json');
+          assert.equal(lock.version, source.version, 'Lockfile version must match package.json');
+          assert.equal(lock.packages[''].version, source.version, 'Root lockfile version must match package.json');
+          assert.equal(source.repository.url, 'git+https://github.com/mercadopago/sdk-js.git');
+          const packed = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/pack.json`, 'utf8'));
+          assert.equal(packed.length, 1);
+          const [pack] = packed;
+          assert.equal(pack.name, '@mercadopago/sdk-js');
+          assert.equal(pack.version, source.version);
+          assert.equal(pack.filename, `mercadopago-sdk-js-${source.version}.tgz`);
+          const files = new Set(pack.files.map(file => file.path));
+          for (const entry of [source.main, source.module, source['jsnext:main'], source.types, source.typings, 'package.json', 'LICENSE']) {
+            assert(files.has(entry), `Missing package entry: ${entry}`);
+          }
+          for (const file of files) {
+            assert(/^(?:dist\/|docs\/|sdk\/|package\.json$|tsconfig\.json$|LICENSE$)/.test(file), `Unexpected package file: ${file}`);
+            assert(!/(?:^|\/)(?:node_modules|test|\.git|\.github)(?:\/|$)|\.(?:test|spec)\.|(?:^|\/)\.npmrc$/.test(file), `Forbidden package file: ${file}`);
+          }
+          const tarballPath = path.join(process.env.RUNNER_TEMP, pack.filename);
+          const tarball = fs.readFileSync(tarballPath);
+          const integrity = `sha512-${crypto.createHash('sha512').update(tarball).digest('base64')}`;
+          assert.equal(pack.integrity, integrity);
+          const dir = path.join(process.env.RUNNER_TEMP, 'npm-release');
+          fs.copyFileSync(tarballPath, path.join(dir, 'package.tgz'));
+          fs.writeFileSync(path.join(dir, 'receipt.json'), JSON.stringify({ name: pack.name, version: pack.version, integrity }, null, 2));
+          console.log(`Validated ${pack.name}@${pack.version}: ${files.size} files; ${integrity}`);
+          NODE
+      - name: Retain the validated release artifact
+        if: github.event_name == 'release'
+        id: artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: npm-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/npm-release/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  publish:
+    if: github.event_name == 'release' && github.repository == 'mercadopago/sdk-js'
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Use the validated npm CLI
+        run: npm install --global npm@11.13.0 --ignore-scripts
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          artifact-ids: ${{ needs.validate.outputs.artifact-id }}
+          path: ${{ runner.temp }}/npm-release/
+          merge-multiple: true
+      - name: Check the artifact and require an unpublished version
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          import crypto from 'node:crypto';
+          const dir = `${process.env.RUNNER_TEMP}/npm-release`;
+          const receipt = JSON.parse(fs.readFileSync(`${dir}/receipt.json`, 'utf8'));
+          const source = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          assert.equal(receipt.name, '@mercadopago/sdk-js');
+          assert.equal(receipt.version, source.version);
+          const integrity = `sha512-${crypto.createHash('sha512').update(fs.readFileSync(`${dir}/package.tgz`)).digest('base64')}`;
+          assert.equal(receipt.integrity, integrity);
+          const response = await fetch(`https://registry.npmjs.org/@mercadopago%2fsdk-js/${encodeURIComponent(receipt.version)}`, { signal: AbortSignal.timeout(30000) });
+          assert.equal(response.status, 404, `Expected an unpublished version; registry returned ${response.status}. Inspect npm before rerunning.`);
+          NODE
+      - name: Publish the validated artifact using OIDC
+        env:
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          unset NODE_AUTH_TOKEN NPM_TOKEN
+          dist_tag=latest
+          if [ "$PRERELEASE" = true ]; then dist_tag=next; fi
+          npm publish "$RUNNER_TEMP/npm-release/package.tgz" --ignore-scripts --userconfig=/dev/null --registry=https://registry.npmjs.org --access public --tag "$dist_tag"
+      - name: Verify the published integrity and provenance
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          import { setTimeout } from 'node:timers/promises';
+          const receipt = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/npm-release/receipt.json`, 'utf8'));
+          const url = `https://registry.npmjs.org/@mercadopago%2fsdk-js/${encodeURIComponent(receipt.version)}`;
+          let published;
+          for (let attempt = 0; attempt < 12; attempt++) {
+            const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(15000) });
+            if (response.ok) {
+              published = await response.json();
+              if (published.dist?.attestations?.provenance) break;
+            }
+            await setTimeout(5000);
+          }
+          assert.equal(published?.version, receipt.version);
+          assert.equal(published?.dist?.integrity, receipt.integrity);
+          assert(published.dist.attestations?.url && published.dist.attestations?.provenance?.predicateType, 'Publication exists but provenance is not visible; inspect before retrying');
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `Published ${receipt.name}@${receipt.version} using OIDC. Registry integrity matches the validated artifact; provenance is available.\n`);
+          NODE
