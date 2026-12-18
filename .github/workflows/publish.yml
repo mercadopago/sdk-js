@@ -99,7 +99,7 @@ jobs:
     if: github.event_name == 'release' && github.repository == 'mercadopago/sdk-js'
     needs: validate
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
@@ -151,7 +151,7 @@ jobs:
           const receipt = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/npm-release/receipt.json`, 'utf8'));
           const url = `https://registry.npmjs.org/@mercadopago%2fsdk-js/${encodeURIComponent(receipt.version)}`;
           let published;
-          for (let attempt = 0; attempt < 12; attempt++) {
+          for (let attempt = 0; attempt < 60; attempt++) {
             const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(15000) });
             if (response.ok) {
               published = await response.json();
